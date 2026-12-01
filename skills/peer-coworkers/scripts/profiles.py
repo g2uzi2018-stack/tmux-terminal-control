@@ -33,6 +33,8 @@ def build_command(profile, cwd, prompt, writable, model=None, effort=None, sessi
     if profile == 'codex':
         cmd = [exe, 'exec', '-C', str(cwd), '-s', 'workspace-write' if writable else 'read-only']
         cmd += (['-m', model] if model else []) + (['-c', f'model_reasoning_effort={effort}'] if effort else [])
+        service_tier = 'fast' if (model, effort) == ('gpt-6-luna', 'max') else 'default'
+        cmd += ['-c', f'service_tier={service_tier}']
         cmd += ['resume', session_id] if session_id else []
         return cmd + ['--json', '-o', str(result_path), '--', prompt]
     if profile == 'agy':
