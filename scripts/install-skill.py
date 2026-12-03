@@ -7,7 +7,8 @@ REQUIRED = ('LICENSE', 'NOTICE', 'SKILL.md', 'references/model-selection.md',
             'scripts/cowork.py', 'scripts/profiles.py', 'scripts/audit.py')
 
 def install(destination):
-    root, dest = Path(__file__).resolve().parents[1], destination.expanduser().absolute()
+    root = Path(__file__).resolve().parents[1]
+    dest = Path(os.path.abspath(destination.expanduser()))
     dest.parent.mkdir(parents=True, exist_ok=True)
     old, staging = None, Path(tempfile.mkdtemp(prefix='.peer-coworkers-install-', dir=dest.parent))
     try:
@@ -23,16 +24,23 @@ def install(destination):
             dest.rename(old)
         try:
             staging.rename(dest)
-        except OSError:
-            if old is not None and not (dest.exists() or dest.is_symlink()):
-                old.rename(dest)
+        except OSError as publish_error:
+            if old is not None:
+                try:
+                    if dest.exists() or dest.is_symlink():
+                        raise RuntimeError(f'destination occupied: {dest}')
+                    old.rename(dest)
+                except (OSError, RuntimeError) as rollback_error:
+                    raise RuntimeError(f'publish failed: {publish_error}; rollback failed: {rollback_error}; backup: {old}') from rollback_error
             raise
+        if old is not None:
+            if old.is_dir() and not old.is_symlink():
+                shutil.rmtree(old)
+            else:
+                old.unlink()
         return dest
     finally:
-        if staging.exists():
-            shutil.rmtree(staging)
-        if old is not None:
-            old.unlink() if old.is_symlink() else (shutil.rmtree(old) if old.exists() else None)
+        shutil.rmtree(staging, ignore_errors=True)
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)

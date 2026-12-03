@@ -1,253 +1,358 @@
 #!/usr/bin/env python3
 """Headless peer coworker runner with lock-derived state and git-tree audit."""
-import argparse, fcntl, hashlib, json, os, re, shutil, signal, subprocess, sys, time, uuid
+import argparse, fcntl, hashlib, json, os, re, shutil, signal, subprocess, sys, time, traceback, uuid
+from contextlib import contextmanager, suppress
 from datetime import datetime, timezone
 from pathlib import Path
 import audit, profiles
 
-def _now(): return datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+USER_ROOT = Path(f'/tmp/peer-coworkers-{os.getuid()}')
 
-def _runs_root():
-    ov = os.environ.get('PEER_RUNS_DIR')
-    root = Path(ov).expanduser().resolve() if ov else Path(f'/tmp/peer-coworkers-{os.getuid()}/runs')
-    root.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    root.mkdir(parents=True, exist_ok=True, mode=0o700)
-    return root
+def _now():
+    return datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+
+def _private_dir(path):
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if path.parent == USER_ROOT and USER_ROOT.stat().st_uid != os.getuid():
+        raise RuntimeError(f'directory must be owned by the current user: {USER_ROOT}')
+    path.mkdir(exist_ok=True, mode=0o700)
+    if path.stat().st_uid != os.getuid():
+        raise RuntimeError(f'directory must be owned by the current user: {path}')
+    return path
+
+def _runs_root(cwd):
+    root = Path(os.environ.get('PEER_RUNS_DIR') or USER_ROOT / 'runs').expanduser().resolve()
+    if root == cwd or cwd in root.parents:
+        raise RuntimeError('runs directory must be outside the workspace')
+    return _private_dir(root)
 
 def _save_run(run_dir, data):
     tmp = run_dir / f'.run.json.{os.getpid()}.tmp'
     tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
-    os.replace(tmp, run_dir / 'run.json')
+    tmp.replace(run_dir / 'run.json')
 
-def _open_run(arg):
-    d = Path(arg).expanduser().resolve(strict=True)
-    return d, json.loads((d / 'run.json').read_text(encoding='utf-8'))
+def _read_run(run_dir):
+    return json.loads((run_dir / 'run.json').read_text('utf-8'))
 
-def _try_flock(path):
-    fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        return fd, None
-    except BlockingIOError:
-        holder = Path(path).read_text('utf-8', 'replace').strip() if Path(path).exists() else ''
-        os.close(fd)
-        return None, holder
+@contextmanager
+def _lock(path, required=True):
+    if path is None:
+        yield None
+        return
+    with os.fdopen(os.open(path, os.O_CREAT | os.O_RDWR, 0o600), 'r+b') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            if required and path.name == 'run.lock':
+                raise RuntimeError('previous round is still running') from None
+            if required:
+                holder = lock.read().decode('utf-8', 'replace').strip()
+                raise RuntimeError(f'workspace already locked by another writable run: {holder or "unknown"}') from None
+            yield None
+        else:
+            yield lock.fileno()
 
 def _is_running(run_dir):
-    fd, _ = _try_flock(Path(run_dir) / 'run.lock')
-    if fd is None: return True
-    os.close(fd)
-    return False
+    with _lock(run_dir / 'run.lock', required=False) as fd:
+        return fd is None
 
-def _derive_status(run_dir, run, rnum):
-    if _is_running(run_dir): return 'running'
-    info = run.get('rounds', {}).get(str(rnum), {})
-    if 'exit_code' not in info: return 'killed'
-    if info.get('timed_out'): return 'timed_out'
-    res = Path(run_dir) / f'result-{rnum}.md'
-    return 'done' if res.is_file() and res.read_text('utf-8', 'replace').strip() else 'failed'
+def _wait_unlock(run_dir, timeout):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline and _is_running(run_dir):
+        time.sleep(0.05)
+    return not _is_running(run_dir)
 
-def _acquire_locks(run_dir, cwd, writable, rnum):
-    run_fd, _ = _try_flock(run_dir / 'run.lock')
-    if run_fd is None:
-        raise RuntimeError('previous round is still running')
-    if not writable:
-        return run_fd, None
-    locks = _runs_root().parent / 'locks'
-    locks.mkdir(parents=True, exist_ok=True, mode=0o700)
-    ws_fd, holder = _try_flock(locks / f"{hashlib.sha256(str(cwd).encode()).hexdigest()[:16]}.lock")
-    if ws_fd is None:
-        os.close(run_fd)
-        raise RuntimeError(f'workspace already locked by another writable run: {holder or "unknown"}')
-    os.ftruncate(ws_fd, 0)
-    os.lseek(ws_fd, 0, os.SEEK_SET)
-    os.write(ws_fd, json.dumps({'run': str(run_dir), 'cwd': str(cwd), 'round': rnum}, ensure_ascii=False).encode())
-    return run_fd, ws_fd
+def _derive_status(run_dir, run, rnum, running):
+    if running:
+        return 'running'
+    info = _round_info(run, rnum)
+    if info.get('stopped') or 'exit_code' not in info:
+        return 'killed'
+    if info.get('timed_out'):
+        return 'timed_out'
+    result = run_dir / f'result-{rnum}.md'
+    if info['exit_code'] == 0 and result.is_file() and result.read_text('utf-8', 'replace').strip():
+        return 'done'
+    return 'failed'
 
-def _spawn_runner(run_dir, rnum, run_data, run_fd, ws_fd):
+def _round_info(run, rnum):
+    return run.get('rounds', {}).get(str(rnum), {})
+
+def _command(run_dir, run, rnum, prompt):
+    return profiles.build_command(
+        run['profile'], run['cwd'], prompt, bool(run.get('write_paths')),
+        model=run.get('model'), effort=run.get('effort'), fast=run.get('fast', False),
+        session_id=run.get('session_id') if rnum > 1 else None, result_path=run_dir / f'result-{rnum}.md',
+    )
+
+def _spawn_runner(run_dir, run, rnum, fds):
     ready_r, ready_w = os.pipe()
-    fds = (run_fd, ready_r) if ws_fd is None else (run_fd, ws_fd, ready_r)
-    cmd = [sys.executable, str(Path(__file__).resolve()), '_runner', '--run', str(run_dir), '--round', str(rnum), '--ready-fd', str(ready_r)]
-    proc = subprocess.Popen(cmd, start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, pass_fds=fds)
-    run_data.update(round=rnum, pgid=proc.pid)
-    run_data.setdefault('rounds', {})[str(rnum)] = {'started_at': _now()}
-    _save_run(run_dir, run_data)
-    os.write(ready_w, b'1')  # Release _runner only after pgid and round metadata are persisted.
-    for fd in (ready_w, ready_r, run_fd, ws_fd):
-        if fd is not None:
-            os.close(fd)
+    cmd = [sys.executable, str(Path(__file__).resolve()), '_runner', '--run', str(run_dir),
+           '--round', str(rnum), '--ready-fd', str(ready_r)]
+    with os.fdopen(ready_r, 'rb'), os.fdopen(ready_w, 'wb', buffering=0) as ready:
+        with (run_dir / f'runner-{rnum}.err').open('wb') as errors:
+            # A stop sent as soon as start returns must reach the installed handler.
+            mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
+            try:
+                proc = subprocess.Popen(cmd, start_new_session=True, stdin=subprocess.DEVNULL,
+                                        stdout=subprocess.DEVNULL, stderr=errors, pass_fds=(*fds, ready_r))
+            finally:
+                signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+        run.update(round=rnum, pgid=proc.pid)
+        _save_run(run_dir, run)
+        ready.write(b'1')
     return proc.pid
 
+def _prompt_path(run_dir, rnum):
+    return run_dir / ('task.md' if rnum == 1 else f'prompt-{rnum}.md')
+
+def _launch_round(run_dir, run, rnum, prompt, run_fd):
+    if len(prompt.encode('utf-8')) > 120 * 1024:
+        raise RuntimeError('prompt exceeds 120 KiB in UTF-8')
+    if '\0' in prompt:
+        raise RuntimeError('prompt contains a NUL character')
+    _command(run_dir, run, rnum, prompt)
+    cwd, workspace_lock = Path(run['cwd']), None
+    if run.get('write_paths'):
+        key = hashlib.sha256(os.fsencode(cwd)).hexdigest()[:16]
+        workspace_lock = _private_dir(USER_ROOT / 'locks') / f'{key}.lock'
+    with _lock(workspace_lock) as ws_fd:
+        if ws_fd is not None:
+            os.ftruncate(ws_fd, 0)
+            os.write(ws_fd, json.dumps({'run': str(run_dir), 'cwd': str(cwd), 'round': rnum}).encode())
+        fds = (run_fd, ws_fd) if ws_fd is not None else (run_fd,)
+        _prompt_path(run_dir, rnum).write_text(prompt, 'utf-8')
+        run.setdefault('rounds', {})[str(rnum)] = {'started_at': _now(), 'start': audit.snapshot(run_dir, cwd)}
+        pid = _spawn_runner(run_dir, run, rnum, fds)
+    return {'run': str(run_dir), 'id': run['id'], 'round': rnum, 'pgid': pid, 'status': 'running'}
+
 def cmd_start(args):
-    cwd = Path(args.cwd).expanduser().resolve(strict=True)
+    cwd = args.cwd.expanduser().resolve(strict=True)
     if Path(audit.git(cwd, 'rev-parse', '--show-toplevel').strip()).resolve() != cwd:
         raise RuntimeError('cwd must be the Git worktree root')
-    if not profiles.resolve_executable(args.profile) or args.timeout <= 0:
-        raise RuntimeError('CLI executable not found or --timeout <= 0')
-    write_paths = [audit.normalize_write_path(cwd, p) for p in args.write]
-    body = Path(args.task_file).expanduser().read_text('utf-8').strip()
-    if not body or (args.name and not re.fullmatch(r'[A-Za-z0-9_.-]+', args.name)):
-        raise RuntimeError('task file is empty or --name is invalid')
-    root = _runs_root()
-    if root == cwd or cwd in root.parents:
-        raise RuntimeError('runs directory must be outside the workspace')
+    if args.timeout <= 0:
+        raise RuntimeError('--timeout must be positive')
+    if args.name and not re.fullmatch(r'[A-Za-z0-9_.-]+', args.name):
+        raise RuntimeError('--name must contain only letters, digits, dots, underscores, or hyphens')
+    body = args.task_file.expanduser().read_text('utf-8').strip()
+    if not body:
+        raise RuntimeError('task file is empty')
+    paths = [audit.normalize_write_path(cwd, p) for p in args.write]
+    scope = f'可写路径: {", ".join(paths)}。不要执行 git add/commit。' if paths else (
+        '本任务为只读调研/审查：严禁修改、创建或删除工作区任何文件，也不要改 git 状态。')
+    prompt = f'{body}\n\n---\n工作目录: {cwd}\n{scope}\n完整报告必须写在最终回复中，以 DONE/PARTIAL/BLOCKED/QUESTION 开头。\n'
     stamp = datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S')
-    run_id = f'{stamp}-{args.name}-{uuid.uuid4().hex[:6]}' if args.name else f'{stamp}-{uuid.uuid4().hex[:8]}'
-    run_dir = root / run_id
+    run_id = '-'.join(filter(None, (stamp, args.name, uuid.uuid4().hex[:8])))
+    run_dir = _runs_root(cwd) / run_id
+    run = {'id': run_id, 'name': args.name, 'profile': args.profile, 'model': args.model, 'effort': args.effort,
+           'cwd': str(cwd), 'write_paths': paths, 'timeout': args.timeout, 'session_id': None,
+           'fast': args.fast, 'created_at': _now()}
     run_dir.mkdir(mode=0o700)
     try:
-        run_fd, ws_fd = _acquire_locks(run_dir, cwd, bool(write_paths), 1)
+        with _lock(run_dir / 'run.lock') as fd:
+            return {**_launch_round(run_dir, run, 1, prompt, fd), 'mode': profiles.mode(args.profile, bool(paths))}
     except Exception:
         shutil.rmtree(run_dir, ignore_errors=True)
         raise
-    scope = f'可写路径: {", ".join(write_paths)}。不要执行 git add/commit。' if write_paths else '本任务为只读调研/审查：严禁修改、创建或删除工作区任何文件，也不要改 git 状态。'
-    (run_dir / 'task.md').write_text(f'{body}\n\n---\n工作目录: {cwd}\n{scope}\n完整报告必须写在最终回复中，以 DONE/PARTIAL/BLOCKED/QUESTION 开头。\n', 'utf-8')
-    base = audit.baseline(run_dir, cwd)
-    run_data = {'id': run_id, 'name': args.name, 'profile': args.profile, 'model': args.model, 'effort': args.effort, 'cwd': str(cwd), 'write_paths': write_paths,
-                'timeout': args.timeout, 'session_id': None, 'pgid': None, 'round': 1, 'round_trees': {'1': base['base_tree']}, 'rounds': {}, 'created_at': _now(), **base}
-    return {'run': str(run_dir), 'id': run_id, 'round': 1, 'pgid': _spawn_runner(run_dir, 1, run_data, run_fd, ws_fd), 'status': 'running'}
 
 def cmd_send(args):
-    run_dir, run_data = _open_run(args.run)
-    msg = Path(args.file).expanduser().read_text('utf-8').strip()
-    if not msg or _is_running(run_dir) or not run_data.get('session_id'):
-        raise RuntimeError('empty message, previous round still running, or missing session_id')
-    cwd, next_round = Path(run_data['cwd']), run_data['round'] + 1
-    run_fd, ws_fd = _acquire_locks(run_dir, cwd, bool(run_data.get('write_paths')), next_round)
-    run_data.setdefault('round_trees', {})[str(next_round)] = audit.worktree_tree(run_dir, cwd)
-    (run_dir / f'prompt-{next_round}.md').write_text(msg + '\n', 'utf-8')
-    return {'run': str(run_dir), 'id': run_data['id'], 'round': next_round, 'pgid': _spawn_runner(run_dir, next_round, run_data, run_fd, ws_fd), 'status': 'running'}
+    with _lock(args.run / 'run.lock') as fd:
+        run = _read_run(args.run)
+        if not run.get('session_id'):
+            raise RuntimeError('missing session_id')
+        msg = args.file.expanduser().read_text('utf-8').strip()
+        if not msg:
+            raise RuntimeError('message file is empty')
+        return _launch_round(args.run, run, run['round'] + 1, msg + '\n', fd)
 
-def _term_group():
-    signal.signal(signal.SIGTERM, signal.SIG_IGN)
-    try: os.killpg(0, signal.SIGTERM)
-    except ProcessLookupError: pass
+def _finish_group(proc):
+    with suppress(ProcessLookupError):
+        for sig, grace in ((signal.SIGTERM, 5), (signal.SIGKILL, 1)):
+            os.killpg(proc.pid, sig)
+            deadline = time.monotonic() + grace
+            while time.monotonic() < deadline:
+                proc.poll()
+                os.killpg(proc.pid, 0)
+                time.sleep(0.05)
+    return proc.wait()
 
 def cmd_runner(args):
-    if not os.read(args.ready_fd, 1):
-        return 1
-    os.close(args.ready_fd)
-    run_dir, run_data = _open_run(args.run)
-    rnum = args.round
-    prompt = (run_dir / ('task.md' if rnum == 1 else f'prompt-{rnum}.md')).read_text('utf-8')
-    result_path, log_path = run_dir / f'result-{rnum}.md', run_dir / f'round-{rnum}.log'
-    cmd = profiles.build_command(run_data['profile'], run_data['cwd'], prompt, bool(run_data.get('write_paths')),
-                                 model=run_data.get('model'), effort=run_data.get('effort'),
-                                 session_id=run_data.get('session_id') if rnum > 1 else None, result_path=result_path)
-    timed_out = False
-    with log_path.open('w', encoding='utf-8') as log_f:
+    run_dir, rnum = args.run, args.round
+    info, error = None, None
+    stopped, timed_out, exit_code = False, False, -signal.SIGTERM
+
+    def stop(_sig, _frame):
+        nonlocal stopped
+        stopped = True
+
+    try:
+        signal.signal(signal.SIGTERM, stop)
+        with os.fdopen(args.ready_fd, 'rb') as ready:
+            if not ready.read(1):
+                return 1
+        run = _read_run(run_dir)
+        info = run['rounds'][str(rnum)]
+        signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM})
+        cwd = Path(run['cwd'])
+        log = run_dir / f'round-{rnum}.log'
+        result = run_dir / f'result-{rnum}.md'
         try:
-            proc = subprocess.Popen(cmd, cwd=run_data['cwd'], stdin=subprocess.DEVNULL, stdout=log_f, stderr=subprocess.STDOUT, close_fds=True)
-            try:
-                exit_code = proc.wait(timeout=run_data.get('timeout', 2700))
-            except subprocess.TimeoutExpired:
-                timed_out = True
-                _term_group()
-                try: exit_code = proc.wait(timeout=5)
-                except subprocess.TimeoutExpired: proc.kill(); exit_code = proc.wait()
-            finally:
-                _term_group()
-        except OSError as exc:
-            log_f.write(f'launch error: {exc}\n')
-            exit_code = 127
-    session_id, last_text, transcript = profiles.parse_log(run_data['profile'], log_path)
-    if transcript:
-        (run_dir / f'transcript-{rnum}.md').write_text(transcript + '\n', 'utf-8')
-    if timed_out or exit_code != 0:
-        result_path.unlink(missing_ok=True)
-    elif not (result_path.is_file() and result_path.read_text('utf-8', 'replace').strip()):
-        result_path.write_text(last_text + '\n', 'utf-8') if last_text else result_path.unlink(missing_ok=True)
-    if session_id:
-        run_data['session_id'] = session_id
-    run_data.setdefault('rounds', {}).setdefault(str(rnum), {}).update(exit_code=exit_code, finished_at=_now(), timed_out=timed_out)
-    _save_run(run_dir, run_data)
-    return 0
+            if not stopped:
+                cmd = _command(run_dir, run, rnum, _prompt_path(run_dir, rnum).read_text('utf-8'))
+                with log.open('wb') as out, (run_dir / f'round-{rnum}.err').open('wb') as err:
+                    proc = subprocess.Popen(cmd, cwd=cwd, stdin=subprocess.DEVNULL, stdout=out, stderr=err,
+                                            start_new_session=True)
+                    try:
+                        deadline = time.monotonic() + run.get('timeout', 2700)
+                        while not stopped and proc.poll() is None and time.monotonic() < deadline:
+                            time.sleep(0.05)
+                        timed_out = not stopped and proc.poll() is None
+                    finally:
+                        exit_code = _finish_group(proc)
+            session_id, last_text, transcript = profiles.parse_log(run['profile'], log)
+            if session_id:
+                run['session_id'] = session_id
+            if transcript:
+                (run_dir / f'transcript-{rnum}.md').write_text(transcript + '\n', 'utf-8')
+            if stopped or timed_out or exit_code:
+                result.unlink(missing_ok=True)
+            elif last_text and not (result.is_file() and result.read_text('utf-8', 'replace').strip()):
+                result.write_text(last_text + '\n', 'utf-8')
+        finally:
+            info['end'] = audit.snapshot(run_dir, cwd)
+    except Exception as exc:
+        traceback.print_exc()
+        error, exit_code = str(exc), -1
+    finally:
+        if info is not None:
+            info.update(exit_code=exit_code, error=error, finished_at=_now(), timed_out=timed_out, stopped=stopped)
+            _save_run(run_dir, run)
+    return int(error is not None)
+
+def _run_audit(run_dir, run, rnum):
+    if rnum is None:
+        base = _round_info(run, 1).get('start')
+        if not base:
+            raise RuntimeError('round 1 snapshot not found')
+        end = None if _is_running(run_dir) else _round_info(run, run['round']).get('end')
+        return audit.report(run_dir, run, base, end)
+    info = _round_info(run, rnum)
+    if 'start' not in info:
+        raise RuntimeError(f'round {rnum} snapshot not found')
+    return audit.report(run_dir, run, info['start'], info.get('end'))
+
+def _tail(path):
+    if path.is_file():
+        with path.open('rb') as stream:
+            stream.seek(max(0, path.stat().st_size - 8192))
+            return '\n'.join(stream.read().decode('utf-8', 'replace').split('\n')[-30:]).strip()
+    return ''
 
 def cmd_wait(args):
-    run_dir, _ = _open_run(args.run)
-    deadline = time.monotonic() + max(0, args.timeout)
-    while _is_running(run_dir) and time.monotonic() < deadline:
-        time.sleep(min(1.0, max(0.05, deadline - time.monotonic())))
-    run_dir, run_data = _open_run(args.run)
-    rnum = run_data['round']
-    status, log_path = _derive_status(run_dir, run_data, rnum), run_dir / f'round-{rnum}.log'
-    out = {'run': str(run_dir), 'id': run_data['id'], 'round': rnum, 'status': status, 'profile': run_data['profile'], 'session_id': run_data.get('session_id')}
-    if status == 'running':
-        return {**out, 'pgid': run_data.get('pgid'), 'log_path': str(log_path)}
-    info, tpath = run_data.get('rounds', {}).get(str(rnum), {}), run_dir / f'transcript-{rnum}.md'
-    out['exit_code'] = info.get('exit_code')
-    if tpath.is_file():
-        out['transcript_path'] = str(tpath)
+    run_dir = args.run
+    running = not _wait_unlock(run_dir, args.timeout)
+    run = _read_run(run_dir)
+    rnum = run['round']
+    info = _round_info(run, rnum)
+    status = _derive_status(run_dir, run, rnum, running)
+    out = {'run': str(run_dir), 'id': run['id'], 'round': rnum, 'status': status,
+           'profile': run['profile'], 'session_id': run.get('session_id'),
+           'exit_code': None if running else info.get('exit_code')}
+    transcript = run_dir / f'transcript-{rnum}.md'
+    if transcript.is_file():
+        out['transcript_path'] = str(transcript)
     if status == 'done':
-        rpath = run_dir / f'result-{rnum}.md'
-        text = rpath.read_text('utf-8', 'replace')
-        out.update(result_path=str(rpath), first_line=next((ln.strip() for ln in text.splitlines() if ln.strip()), '')[:160])
-        if len(text.strip()) < 200:
+        result = run_dir / f'result-{rnum}.md'
+        body = result.read_text('utf-8', 'replace').strip()
+        out.update(result_path=str(result), first_line=body.split('\n', 1)[0][:160])
+        if len(body) < 200:
             out['hint'] = '完整内容见 transcript'
     else:
-        lines = log_path.read_text('utf-8', 'replace').splitlines() if log_path.is_file() else []
-        out.update(timed_out=info.get('timed_out', False), log_path=str(log_path), log_tail='\n'.join(lines[-30:]))
-    return {**out, 'audit': audit.report(run_dir, run_data)}
+        log = run_dir / f'round-{rnum}.log'
+        out.update(log_path=str(log), log_tail=_tail(log), timed_out=info.get('timed_out', False))
+        tails = {name: tail for name in (f'round-{rnum}.err', f'runner-{rnum}.err') if (tail := _tail(run_dir / name))}
+        if tails:
+            out['err_tail'] = tails
+    if status == 'running':
+        return {**out, 'pgid': run.get('pgid')}
+    if info.get('error') is not None:
+        out['error'] = info['error']
+    try:
+        out['audit'] = _run_audit(run_dir, run, rnum)
+    except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
+        out['audit_error'] = str(exc)
+    return out
 
 def cmd_log(args):
-    run_dir, run_data = _open_run(args.run)
-    rnum = run_data['round']
-    log_path = run_dir / f'round-{rnum}.log'
-    return {'run': str(run_dir), 'round': rnum, 'status': _derive_status(run_dir, run_data, rnum),
-            'log_path': str(log_path), 'text': profiles.format_log(run_data['profile'], log_path, tail=args.tail)}
+    running, run = _is_running(args.run), _read_run(args.run)
+    rnum = run['round']
+    log = args.run / f'round-{rnum}.log'
+    status = _derive_status(args.run, run, rnum, running)
+    return {'run': str(args.run), 'round': rnum, 'status': status, 'log_path': str(log),
+            'text': profiles.format_log(run['profile'], log, tail=args.tail)}
 
 def cmd_diff(args):
-    run_dir, run_data = _open_run(args.run)
-    trees = run_data.get('round_trees', {})
-    since = trees.get(str(args.round)) if args.round is not None else None
-    if args.round is not None and not since:
-        raise RuntimeError(f'round {args.round} tree not found')
-    until = trees.get(str(args.round + 1)) if args.round is not None else None
-    return {'run': str(run_dir), 'round': args.round or 'all', **audit.report(run_dir, run_data, since, until)}
+    report = _run_audit(args.run, _read_run(args.run), args.round)
+    return {'run': str(args.run), 'round': args.round if args.round is not None else 'all', **report}
+
+def _is_runner(pid, run_dir):
+    try:
+        argv = Path(f'/proc/{pid}/cmdline').read_bytes().split(b'\0')
+    except OSError:
+        return False
+    return b'_runner' in argv and os.fsencode(run_dir) in argv
 
 def cmd_stop(args):
-    run_dir, run_data = _open_run(args.run)
-    if not _is_running(run_dir):
-        return {'run': str(run_dir), 'stopped': False, 'status': _derive_status(run_dir, run_data, run_data['round'])}
-    pgid = run_data.get('pgid')
-    if pgid:
-        for sig, span in ((signal.SIGTERM, 5.0), (signal.SIGKILL, 2.0)):
-            if not _is_running(run_dir):
-                break
-            try:
-                os.killpg(pgid, sig)
-            except ProcessLookupError:
-                break
-            end = time.monotonic() + span
-            while _is_running(run_dir) and time.monotonic() < end:
-                time.sleep(0.05)
-    return {'run': str(run_dir), 'stopped': True, 'status': _derive_status(run_dir, run_data, run_data['round'])}
+    run_dir = args.run
+    running, run = _is_running(run_dir), _read_run(run_dir)
+    rnum, pid, stopped = run['round'], run.get('pgid'), False
+    if running and _is_runner(pid, run_dir):
+        with suppress(ProcessLookupError):
+            os.kill(pid, signal.SIGTERM)
+            stopped = True
+            if not _wait_unlock(run_dir, 7) and _is_runner(pid, run_dir):
+                os.kill(pid, signal.SIGKILL)
+                _wait_unlock(run_dir, 1)
+    elif running and _is_running(run_dir):
+        raise RuntimeError(f'PID {pid} does not match the runner for {run_dir}')
+    running_now = _is_running(run_dir)
+    current = _read_run(run_dir)
+    still_running = running_now and current['round'] == rnum
+    status = _derive_status(run_dir, current, rnum, still_running)
+    return {'run': str(run_dir), 'stopped': stopped, 'status': status}
 
 def main():
-    p = argparse.ArgumentParser(description=__doc__)
-    sub = p.add_subparsers(dest='cmd', required=True)
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest='cmd', required=True)
     sub.add_parser('doctor')
-    st = sub.add_parser('start')
-    for arg, kw in (('--cwd', {'required': True}), ('--profile', {'choices': tuple(profiles.PROFILES), 'required': True}),
-                    ('--model', {}), ('--effort', {}), ('--task-file', {'required': True}),
-                    ('--write', {'action': 'append', 'default': []}), ('--name', {}), ('--timeout', {'type': int, 'default': 2700})):
-        st.add_argument(arg, **kw)
-    for name, extra in (('wait', ('--timeout', {'type': int, 'default': 120})), ('send', ('--file', {'required': True})),
-                        ('log', ('--tail', {'type': int, 'default': 50})), ('diff', ('--round', {'type': int})), ('stop', None)):
-        c = sub.add_parser(name)
-        c.add_argument('--run', required=True)
-        if extra:
-            c.add_argument(extra[0], **extra[1])
-    rn = sub.add_parser('_runner')
-    for arg, kw in (('--run', {'required': True}), ('--round', {'type': int, 'required': True}), ('--ready-fd', {'type': int, 'required': True})):
-        rn.add_argument(arg, **kw)
-    args = p.parse_args()
+    start = sub.add_parser('start')
+    for flag in ('--cwd', '--task-file'):
+        start.add_argument(flag, required=True, type=Path)
+    start.add_argument('--profile', choices=tuple(profiles.PROFILES), required=True)
+    start.add_argument('--write', action='append', default=[])
+    start.add_argument('--timeout', type=int, default=2700)
+    start.add_argument('--fast', action='store_true')
+    for flag in ('--model', '--effort', '--name'):
+        start.add_argument(flag)
+    handlers = {'start': cmd_start, 'wait': cmd_wait, 'send': cmd_send, 'log': cmd_log,
+                'diff': cmd_diff, 'stop': cmd_stop, '_runner': cmd_runner}
+    commands = {name: sub.add_parser(name) for name in handlers if name != 'start'}
+    for command in commands.values():
+        command.add_argument('--run', required=True, type=Path)
+    commands['wait'].add_argument('--timeout', type=int, default=120)
+    commands['send'].add_argument('--file', type=Path, required=True)
+    commands['log'].add_argument('--tail', type=int, default=50)
+    commands['diff'].add_argument('--round', type=int)
+    for flag in ('--round', '--ready-fd'):
+        commands['_runner'].add_argument(flag, required=True, type=int)
+    args = parser.parse_args()
     if args.cmd == '_runner':
         return cmd_runner(args)
     try:
-        handlers = {'doctor': lambda _: {'profiles': profiles.doctor()}, 'start': cmd_start, 'wait': cmd_wait,
-                    'send': cmd_send, 'log': cmd_log, 'diff': cmd_diff, 'stop': cmd_stop}
-        print(json.dumps(handlers[args.cmd](args), ensure_ascii=False, indent=2))
+        if hasattr(args, 'run'):
+            args.run = args.run.expanduser().resolve(strict=True)
+        out = {'profiles': profiles.doctor()} if args.cmd == 'doctor' else handlers[args.cmd](args)
+        print(json.dumps(out, ensure_ascii=False, indent=2))
         return 0
     except Exception as exc:
         print(f'error: {exc}', file=sys.stderr)
