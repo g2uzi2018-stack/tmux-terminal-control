@@ -5,7 +5,7 @@ description: 无头调用独立 CLI（codex / agy / cursor）做只读审查、�
 
 # Peer Coworkers
 
-主代理负责实现、集成、裁决和验收。Peer 默认只读，优先审查方案、代码 diff 和测试证据。派工时给出相关文件或 diff 及验收条件，要求仅报告现实可达、值得本轮修改的具体缺陷与证据，并将非阻断建议分开列出。模型与分工见 [模型选型](references/model-selection.md)。
+主代理负责实现、集成、裁决和验收。Peer 默认只读，优先审查方案、代码 diff 和测试证据。派工时给出相关文件或 diff 及验收条件，要求区分阻断缺陷与非阻断建议，并附具体证据。模型与分工见 [模型选型](references/model-selection.md)。
 
 在仓库根目录用 `python3 scripts/install-skill.py [--dest PATH]` 安装。默认目录为 `${CODEX_HOME:-$HOME/.codex}/skills/peer-coworkers`。
 
@@ -22,8 +22,7 @@ python3 "$P" stop --run "$RUN"
 
 ## 规则与边界
 
-- **主代理裁决与防过度防御**。Peer 只提供证据与风险，**没有一票否决权**；严禁把“刷到所有 Peer 回复 `APPROVED`”作为完成条件。主代理须独立甄别：必修真实缺陷（编译失败、签名错配、功能回归、核心逻辑错），直接驳回或记档过度防御建议（脱离物理量纲的极值防护、需多重巧合的极窄时间缝隙、与本轮无关的基线旧问题、以及为堵纸面反例而引入复杂新状态机的方案）。同一改动审查原则上不超过 **2 轮**（初审修真缺陷 + 1 次复核即由主代理拍板收口），禁止多轮无限拉锯。
-
+- **主代理裁决**。Peer 只提供证据与风险，无一票否决权，不以刷满 `APPROVED` 为完成条件。主代理按实际风险与改动成本独立取舍：修复本轮阻断缺陷，无关旧问题单列记账，收益低于复杂度的防御性建议直接驳回或记为已知边界。同一改动审查不超过 2 轮。
 - **只读派工**省略 `--write`。Codex 使用 OS 只读沙箱（`read-only-sandbox`），Cursor 使用 `--mode plan`（`plan-readonly`），AGY 的只读范围靠提示词声明（`advisory-readonly`）。适合独立交付的实现任务才加可重复的 `--write PATH`，明确写入范围和验收条件。可写任务的 `mode` 为 `workspace-write`。
 - **执行参数**。Codex 默认用标准速度，`start --fast` 显式请求 Fast，后续 `send` 沿用该设置。每轮实际传入的 prompt 最多 120 KiB（UTF-8）。超长上下文请放在文件中，并在任务里给出路径。
 - **运行目录与写锁**。默认运行目录是 `/tmp/peer-coworkers-$(id -u)/runs`。`PEER_RUNS_DIR` 可指定工作区之外、归当前用户所有的目录。写锁固定在 `/tmp/peer-coworkers-$(id -u)/locks`，同一工作区同时最多一个可写任务，只读任务不限。
